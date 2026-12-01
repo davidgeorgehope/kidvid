@@ -1,0 +1,4 @@
+# Kids' KidVid phone(s) for kidvid-pixel-deploy.sh, by hardware serial
+# (adb getprop ro.serialno). First reachable one is deployed.
+ZT422C8G9P   # moto g 2026 (utah), not rooted, wireless debugging, from Nov 30 2026
+# 26141JEGR16943   # Pixel 6a (bluejay), rooted, pool-dead Nov 2026; used pixel_ip:5555

@@ -105,6 +105,8 @@ public class MainActivity extends Activity {
     private final Runnable stickyReturnRunnable = new Runnable() {
         @Override public void run() {
             if (parentExitRequested || isFinishing()) return;
+            // Parent asked for the system power menu (no-root power off).
+            if (ParentPowerMenu.isOpen()) return;
             // Don't fight a screen-off pause; resume + pin when the display wakes.
             Boolean interactive = null;
             try {
@@ -206,7 +208,13 @@ public class MainActivity extends Activity {
 
         initVolumeControl();
 
-        if (checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+        registerAdbWifiKeeper();
+
+        // Android 13+ never grants READ_EXTERNAL_STORAGE to this target, and the
+        // library lives in app-private dirs, so do not show a permission dialog
+        // (kids would see it on boot).
+        if (Build.VERSION.SDK_INT < 33
+                && checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(new String[]{Manifest.permission.READ_EXTERNAL_STORAGE}, PERM_REQUEST);
         } else {
             loadAndPlay();
@@ -224,6 +232,28 @@ public class MainActivity extends Activity {
      * Soft pin always; Device Owner hardens lock-task when available.
      * Fire cannot set Device Owner without wipe — soft pin is the default.
      */
+    private android.net.ConnectivityManager.NetworkCallback adbWifiCallback;
+
+    private void registerAdbWifiKeeper() {
+        AdbWifiKeeper.ensure(this);
+        try {
+            android.net.ConnectivityManager cm =
+                    (android.net.ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+            if (cm == null || Build.VERSION.SDK_INT < 24) return;
+            final android.content.Context app = getApplicationContext();
+            adbWifiCallback = new android.net.ConnectivityManager.NetworkCallback() {
+                @Override
+                public void onAvailable(android.net.Network network) {
+                    // Give AdbService a moment to see the trusted Wi-Fi first.
+                    new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
+                        @Override public void run() { AdbWifiKeeper.ensure(app); }
+                    }, 5000);
+                }
+            };
+            cm.registerDefaultNetworkCallback(adbWifiCallback);
+        } catch (Exception ignored) {}
+    }
+
     private void enableLockTask() {
         try {
             DevicePolicyManager dpm = (DevicePolicyManager) getSystemService(DEVICE_POLICY_SERVICE);
@@ -233,7 +263,9 @@ public class MainActivity extends Activity {
                 try {
                     dpm.setLockTaskPackages(admin, new String[]{getPackageName(), "com.topjohnwu.magisk"});
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                        dpm.setLockTaskFeatures(admin, DevicePolicyManager.LOCK_TASK_FEATURE_NONE);
+                        dpm.setLockTaskFeatures(admin, ParentPowerMenu.isOpen()
+                                ? DevicePolicyManager.LOCK_TASK_FEATURE_GLOBAL_ACTIONS
+                                : DevicePolicyManager.LOCK_TASK_FEATURE_NONE);
                     }
                 } catch (Exception ignored) {}
                 try {
@@ -241,6 +273,10 @@ public class MainActivity extends Activity {
                 } catch (Exception ignored) {}
                 try {
                     dpm.setStatusBarDisabled(admin, true);
+                } catch (Exception ignored) {}
+                // Never show a runtime permission prompt in the kiosk.
+                try {
+                    dpm.setPermissionPolicy(admin, DevicePolicyManager.PERMISSION_POLICY_AUTO_GRANT);
                 } catch (Exception ignored) {}
                 // Package replace (adb install -r) can drop the HOME role back to
                 // Nexus Launcher. Re-assert it on every start so a screen-on after
@@ -1311,6 +1347,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        AdbWifiKeeper.ensure(this);
         stickyHandler.removeCallbacks(stickyReturnRunnable);
         hideSystemUI();
         if (!parentExitRequested) {
@@ -1333,6 +1370,14 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        if (adbWifiCallback != null) {
+            try {
+                android.net.ConnectivityManager cm =
+                        (android.net.ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+                if (cm != null) cm.unregisterNetworkCallback(adbWifiCallback);
+            } catch (Exception ignored) {}
+            adbWifiCallback = null;
+        }
         stickyHandler.removeCallbacksAndMessages(null);
         cancelParentDeleteHold();
         seekHandler.removeCallbacksAndMessages(null);

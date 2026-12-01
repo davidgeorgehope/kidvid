@@ -21,7 +21,17 @@ public class KidVidPowerActionsTest {
         boolean rebootThrows;
         boolean rootFailsFirst;
         int rootFailCountLeft;
+        boolean menuOpened;
         final List<String> rootCommands = new ArrayList<String>();
+
+        @Override
+        public boolean openSystemPowerMenu() {
+            if (!deviceOwner) {
+                return false;
+            }
+            menuOpened = true;
+            return true;
+        }
 
         @Override
         public boolean isDeviceOwner() {
@@ -158,5 +168,31 @@ public class KidVidPowerActionsTest {
         // reboot -p / reboot will not return; treat a live process as success
         // so we do not immediately fall through to a second command.
         assertTrue(PowerActions.rootProcessAccepted(new FakeProcess(null), 30));
+    }
+
+    @Test
+    public void powerOffWithoutRootOpensSystemMenuForDeviceOwner() {
+        FakeHost host = new FakeHost();
+        host.deviceOwner = true;
+        host.rootFailCountLeft = 2;
+        assertEquals(PowerActions.POWER_OFF_MENU_OPENED, PowerActions.powerOffResult(host));
+        assertTrue(host.menuOpened);
+        assertEquals(2, host.rootCommands.size());
+    }
+
+    @Test
+    public void powerOffWithoutRootOrOwnerFails() {
+        FakeHost host = new FakeHost();
+        host.rootFailCountLeft = 2;
+        assertEquals(PowerActions.POWER_OFF_FAILED, PowerActions.powerOffResult(host));
+        assertFalse(host.menuOpened);
+    }
+
+    @Test
+    public void powerOffWithRootNeverOpensMenu() {
+        FakeHost host = new FakeHost();
+        host.deviceOwner = true;
+        assertEquals(PowerActions.POWER_OFF_ISSUED, PowerActions.powerOffResult(host));
+        assertFalse(host.menuOpened);
     }
 }

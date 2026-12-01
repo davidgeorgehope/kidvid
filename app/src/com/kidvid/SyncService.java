@@ -83,6 +83,7 @@ public class SyncService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         Log.i(TAG, "Sync service started");
+        AdbWifiKeeper.ensure(this);
 
         // Start as foreground service so Android doesn't kill us mid-download
         Notification notification = buildNotification("Syncing videos...");

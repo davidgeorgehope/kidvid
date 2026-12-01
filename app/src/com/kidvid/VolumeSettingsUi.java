@@ -493,9 +493,21 @@ final class VolumeSettingsUi {
                         if (parent != null) {
                             parent.dismiss();
                         }
-                        boolean ok = restart
-                                ? PowerActions.restart(powerHost(activity))
-                                : PowerActions.powerOff(powerHost(activity));
+                        if (!restart) {
+                            int result = PowerActions.powerOffResult(powerHost(activity));
+                            if (result == PowerActions.POWER_OFF_MENU_OPENED) {
+                                new AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                                        .setTitle("Hold the power button")
+                                        .setMessage("Hold the power button for 2 seconds, then tap Power off. "
+                                                + "The kid lock comes back in 60 seconds if you do not.")
+                                        .setPositiveButton("OK", null)
+                                        .show();
+                            } else if (result == PowerActions.POWER_OFF_FAILED) {
+                                Toast.makeText(activity, "Could not power off", Toast.LENGTH_SHORT).show();
+                            }
+                            return;
+                        }
+                        boolean ok = PowerActions.restart(powerHost(activity));
                         if (!ok) {
                             Toast.makeText(activity,
                                     restart ? "Could not restart" : "Could not power off",
@@ -536,6 +548,38 @@ final class VolumeSettingsUi {
                     dpm.reboot(admin);
                     return true;
                 } catch (Exception e) {
+                    return false;
+                }
+            }
+
+            @Override
+            public boolean openSystemPowerMenu() {
+                try {
+                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
+                        return false;
+                    }
+                    final DevicePolicyManager dpm = (DevicePolicyManager) activity.getSystemService(
+                            Activity.DEVICE_POLICY_SERVICE);
+                    if (dpm == null || !dpm.isDeviceOwnerApp(activity.getPackageName())) {
+                        return false;
+                    }
+                    final ComponentName admin = new ComponentName(activity, KidVidDeviceAdmin.class);
+                    ParentPowerMenu.open();
+                    dpm.setLockTaskFeatures(admin, DevicePolicyManager.LOCK_TASK_FEATURE_GLOBAL_ACTIONS);
+                    new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (ParentPowerMenu.isOpen()) {
+                                return;
+                            }
+                            try {
+                                dpm.setLockTaskFeatures(admin, DevicePolicyManager.LOCK_TASK_FEATURE_NONE);
+                            } catch (Exception ignored) {}
+                        }
+                    }, ParentPowerMenu.WINDOW_MS + 500L);
+                    return true;
+                } catch (Exception e) {
+                    ParentPowerMenu.close();
                     return false;
                 }
             }

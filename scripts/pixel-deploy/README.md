@@ -29,3 +29,32 @@ Install (once) on the mini, after the newer APK is staged:
     mkdir -p ~/.config/kidvid-pixel-deploy
     cp scripts/pixel-deploy/com.kidvid.pixel-deploy.plist ~/Library/LaunchAgents/
     launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.kidvid.pixel-deploy.plist
+
+## Which phone (phones.txt)
+
+The target is chosen by hardware serial from `phones.txt` (first reachable
+wins). Since Nov 30, 2026 that is the **moto g 2026** `ZT422C8G9P`, which
+is **not rooted** and is reached over Android wireless debugging (random TLS
+port, found with `adb mdns services` as `adb-<serial>-…_adb-tls-connect`).
+The retired rooted Pixel 6a (`pixel_ip:5555`) is only used if `phones.txt`
+is missing.
+
+On a non-rooted phone the same script also provisions it, idempotently:
+
+- installs KidVid if it is missing, then `dpm set-device-owner
+  com.kidvid/.KidVidDeviceAdmin` (only when the phone has 0 accounts and 1
+  user; otherwise it fails with the reason and never wipes)
+- grants `WRITE_SECURE_SETTINGS` so `BootReceiver` turns wireless debugging
+  back on after a reboot
+- OTA off (`ota_disable_automatic_update 1`, `com.motorola.ccc.ota`
+  disabled), KidVid on the Doze allowlist, long-press power = power menu
+- keyguard off with `cmd lock_settings set-disabled true` (no `su`)
+- skips the Magisk `kidvid_lock` module; KidVid's in-app VolumeController
+  enforces the parent volume policy, and the PIN screen's Power off opens
+  the system power menu for 60 s (hold power, tap Power off) because there
+  is no root for `reboot -p`
+
+First provision of a new phone (parent-approved, so no idle wait):
+
+    KIDVID_DEPLOY_STATE=~/.config/kidvid-phone-deploy-<serial> KIDVID_DEPLOY_FORCE=1 \
+        bash scripts/pixel-deploy/kidvid-pixel-deploy.sh

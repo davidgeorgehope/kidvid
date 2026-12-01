@@ -219,6 +219,71 @@ IP=$(cat "$IPF" 2>/dev/null || true)
 IP=${IP:-$DEFAULT_IP}
 SERIAL="$IP:5555"
 
+# The kids' phone is named by hardware serial in phones.txt (first
+# reachable wins). A non-rooted phone (moto g 2026, Nov 30 2026) uses
+# Android 11+ wireless debugging: a random TLS port advertised over mDNS
+# as adb-<serial>-xxxx._adb-tls-connect._tcp. Only when phones.txt is
+# missing do we fall back to the retired rooted Pixel at pixel_ip:5555.
+PHONES_FILE="${KIDVID_PHONES_FILE:-$REPO/scripts/pixel-deploy/phones.txt}"
+phone_serials() {
+    [ -f "$PHONES_FILE" ] || return 0
+    sed -e 's/#.*//' -e 's/[[:space:]]//g' "$PHONES_FILE" | grep -v '^$' || true
+}
+
+# Print an `adb -s` id whose ro.serialno is $1 (IP:port transports first).
+transport_for_serial() {
+    local want=$1 id sn ids
+    ids=$(run_timeout 8 "$ADB" devices 2>/dev/null | awk 'NR>1 && $2=="device"{print $1}')
+    for id in $ids; do
+        case "$id" in
+            *:*)
+                sn=$(run_timeout 10 "$ADB" -s "$id" shell getprop ro.serialno 2>/dev/null | tr -d '\r')
+                if [ "$sn" = "$want" ]; then
+                    printf '%s\n' "$id"
+                    return 0
+                fi
+                ;;
+        esac
+    done
+    for id in $ids; do
+        case "$id" in
+            "$want"|adb-"$want"-*)
+                printf '%s\n' "$id"
+                return 0
+                ;;
+        esac
+    done
+    return 1
+}
+
+# adb connect to the phone's advertised wireless-debugging endpoint.
+connect_serial_mdns() {
+    local want=$1 hostport
+    hostport=$(run_timeout 10 "$ADB" mdns services 2>/dev/null \
+        | awk -v s="adb-$want-" 'index($1, s) == 1 && $2 ~ /_adb-tls-connect/ {print $3}' | head -1)
+    [ -n "$hostport" ] || return 1
+    run_timeout 20 "$ADB" connect "$hostport" >/dev/null 2>&1 || true
+    sleep 1
+}
+
+PHONE_SN=
+resolve_phone() {
+    local sn t
+    for sn in $(phone_serials); do
+        t=$(transport_for_serial "$sn" || true)
+        if [ -z "$t" ]; then
+            connect_serial_mdns "$sn" || true
+            t=$(transport_for_serial "$sn" || true)
+        fi
+        if [ -n "$t" ]; then
+            SERIAL=$t
+            PHONE_SN=$sn
+            return 0
+        fi
+    done
+    return 1
+}
+
 ensure_connected() {
     local tries=${1:-6} i out
     out=$(run_timeout 8 "$ADB" devices) || true
@@ -243,13 +308,74 @@ ensure_connected() {
 # A few short connects are enough: the agent retries every 90s. A long
 # 6x20s loop overlaps the next poll and looks like failure spam while
 # the phone is simply off the home LAN.
-if ! ensure_connected 3; then
+if [ -n "$(phone_serials)" ]; then
+    if ! resolve_phone; then
+        log_wait "phone unreachable ($(phone_serials | tr '\n' ' ')) over wireless debugging (waiting until it is back on the home LAN; not a failure)"
+        exit 0
+    fi
+elif ! ensure_connected 3; then
     log_wait "pixel unreachable $IP (waiting until it is back on the home LAN; not a failure)"
     exit 0
 fi
 
 SHELLC() {
     run_timeout "${1:-20}" "$ADB" -s "$SERIAL" shell "${@:2}"
+}
+
+# Rooted (Magisk) Pixel vs. a stock phone. Without root: no Magisk module,
+# the app's own VolumeController enforces volume, and keyguard is turned
+# off through the shell `cmd lock_settings` (allowed when no PIN is set).
+HAS_ROOT=0
+if SHELLC 15 su -c id 2>/dev/null | grep -q 'uid=0'; then
+    HAS_ROOT=1
+fi
+log "target $SERIAL serial=${PHONE_SN:-legacy} root=$HAS_ROOT"
+
+keyguard_off() {
+    if [ "$HAS_ROOT" = "1" ]; then
+        run_timeout 20 "$ADB" -s "$SERIAL" shell su -c "locksettings set-disabled true" >/dev/null 2>&1 || true
+    else
+        SHELLC 20 cmd lock_settings set-disabled true >/dev/null 2>&1 || true
+    fi
+}
+
+# One-time phone policy, idempotent on every deploy:
+# - Device Owner (KidVid lock task, keyguard + status bar off, HOME). Only
+#   set when the phone has no accounts and one user, which Android requires
+#   anyway. Never wipes: anything else fails with the reason.
+# - WRITE_SECURE_SETTINGS so BootReceiver turns wireless debugging back on
+#   after a reboot (no root, so no persistent adbd on 5555).
+# - OTA off, KidVid exempt from Doze (sync), long-press power = power menu
+#   (used by the no-root parent power-off).
+OTA_PACKAGES="com.motorola.ccc.ota com.google.android.gms.update"
+ensure_phone_policy() {
+    local owners accounts users out p
+    SHELLC 15 pm grant com.kidvid android.permission.WRITE_SECURE_SETTINGS >/dev/null 2>&1 || true
+    owners=$(SHELLC 15 dpm list-owners 2>/dev/null || true)
+    if ! printf '%s\n' "$owners" | grep -q 'com.kidvid'; then
+        accounts=$(SHELLC 20 dumpsys account 2>/dev/null | sed -n 's/^[[:space:]]*Accounts: \([0-9]*\).*/\1/p' | head -1)
+        users=$(SHELLC 15 pm list users 2>/dev/null | grep -c 'UserInfo{')
+        if [ "${accounts:-x}" = "0" ] && [ "${users:-0}" = "1" ] && printf '%s\n' "$owners" | grep -qi 'no owners'; then
+            out=$(SHELLC 30 dpm set-device-owner com.kidvid/.KidVidDeviceAdmin 2>&1) || true
+            log "set-device-owner: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-240)"
+            if ! printf '%s\n' "$out" | grep -q 'Success'; then
+                finish_fail 8 "dpm set-device-owner failed: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-200)"
+            fi
+        else
+            finish_fail 8 "cannot set KidVid Device Owner without a wipe: accounts=${accounts:-?} users=${users:-?} owners=$(printf '%s' "$owners" | tr '\n' ' ' | cut -c1-120). Not wiping; parent decision."
+        fi
+    fi
+    SHELLC 15 settings put global ota_disable_automatic_update 1 >/dev/null 2>&1 || true
+    for p in $OTA_PACKAGES; do
+        if SHELLC 15 pm path "$p" 2>/dev/null | grep -q package:; then
+            SHELLC 15 pm disable-user --user 0 "$p" >/dev/null 2>&1 || true
+        fi
+    done
+    SHELLC 15 settings put global power_button_long_press 1 >/dev/null 2>&1 || true
+    SHELLC 15 cmd deviceidle whitelist +com.kidvid >/dev/null 2>&1 || true
+    SHELLC 15 settings put global adb_wifi_enabled 1 >/dev/null 2>&1 || true
+    keyguard_off
+    log "phone policy: owners=$(SHELLC 15 dpm list-owners 2>/dev/null | tr '\n' ' ' | cut -c1-120) ota_off=$(SHELLC 10 settings get global ota_disable_automatic_update 2>/dev/null | tr -d '\r')"
 }
 
 # True when the default panel is on. Android 15 still prints Display State=
@@ -310,7 +436,7 @@ relaunch_kiosk() {
     was_awake=0
     display_is_on && was_awake=1
 
-    run_timeout 20 "$ADB" -s "$SERIAL" shell su -c "locksettings set-disabled true" >/dev/null 2>&1 || true
+    keyguard_off
     run_timeout 20 "$ADB" -s "$SERIAL" shell cmd package set-home-activity com.kidvid/.MainActivity >/dev/null 2>&1 || true
     # Package replace can leave the old process running so onCreate/onResume
     # never re-applies setKeyguardDisabled. Force-stop so the new APK starts clean.
@@ -356,7 +482,7 @@ relaunch_kiosk() {
     log "kiosk screen-cycle keyguard=${kg:-?} focus=${focus:-?} lock=${state:-?}"
     if [ "$kg" = "true" ] || ! printf '%s' "${focus:-}" | grep -q "com.kidvid" || [ "$state" != "LOCKED" ]; then
         # Re-apply policy and retry once; package replace can drop DPM keyguard disable.
-        run_timeout 20 "$ADB" -s "$SERIAL" shell su -c "locksettings set-disabled true" >/dev/null 2>&1 || true
+        keyguard_off
         if ! ensure_lock_task; then
             log "kiosk screen-cycle retry failed to re-enter LOCKED"
         fi
@@ -488,6 +614,8 @@ if [ "$SKIP_INSTALL" = "0" ]; then
     log "install ok"
 fi
 
+ensure_phone_policy
+
 # Update Magisk module files (policy + service). Keylayouts unchanged.
 # Live restart of the volume loop is safe: it only sets STREAM_MUSIC.
 # Do not pass a multi-line script to `adb shell su -c` — Magisk su then
@@ -501,7 +629,9 @@ fi
 # in a separate, stdin-closed session after OK is observed.
 MAGISK_OK=0
 MOD_SRC="$REPO/magisk/kidvid_lock"
-if [ -f "$MOD_SRC/service.sh" ] && [ -f "$MOD_SRC/volume_policy.sh" ]; then
+if [ "$HAS_ROOT" != "1" ]; then
+    log "no root: skipping Magisk kidvid_lock (KidVid enforces volume in-app)"
+elif [ -f "$MOD_SRC/service.sh" ] && [ -f "$MOD_SRC/volume_policy.sh" ]; then
     run_timeout 30 "$ADB" -s "$SERIAL" push "$MOD_SRC/service.sh" /data/local/tmp/kidvid_service.sh >/dev/null
     run_timeout 30 "$ADB" -s "$SERIAL" push "$MOD_SRC/volume_policy.sh" /data/local/tmp/kidvid_volume_policy.sh >/dev/null
     run_timeout 30 "$ADB" -s "$SERIAL" push "$MOD_SRC/module.prop" /data/local/tmp/kidvid_module.prop >/dev/null
@@ -580,7 +710,7 @@ if [ "$SKIP_INSTALL" = "0" ]; then
     fi
 fi
 
-if [ -f "$MOD_SRC/service.sh" ] && [ -f "$MOD_SRC/volume_policy.sh" ] && [ "$MAGISK_OK" != "1" ]; then
+if [ "$HAS_ROOT" = "1" ] && [ -f "$MOD_SRC/service.sh" ] && [ -f "$MOD_SRC/volume_policy.sh" ] && [ "$MAGISK_OK" != "1" ]; then
     finish_fail 6 "magisk module copy failed (su). apk may already be installed; module not updated"
 fi
 
@@ -592,6 +722,17 @@ if [ "$SKIP_INSTALL" = "0" ]; then
     if [ "${NEW_CODE:-0}" -lt "$APK_CODE" ]; then
         finish_fail 4 "verify failed: installed versionCode=${NEW_CODE:-unset} versionName=${NEW_NAME:-unset}, expected $APK_CODE $APK_NAME"
     fi
+fi
+
+if [ "$HAS_ROOT" != "1" ]; then
+    # Prefs are private without root; forcing the default policy from here
+    # would fight the parent's PIN settings. KidVid's VolumeController owns it.
+    HAVE=$(SHELLC 15 cmd audio get-stream-volume 3 2>/dev/null | sed -n 's/.*-> \([0-9][0-9]*\).*/\1/p' | head -1)
+    STREAM_MAX=$(SHELLC 15 cmd audio get-stream-max-volume 3 2>/dev/null | sed -n 's/.*\([0-9][0-9]*\).*/\1/p' | head -1)
+    DETAIL="installed ${NEW_NAME} (versionCode ${NEW_CODE}) on ${PHONE_SN:-$SERIAL}, Device Owner kiosk verified, volume ${HAVE:-?}/${STREAM_MAX:-?} (in-app policy, no root)"
+    log "success $DETAIL"
+    echo "$DETAIL" > "$STATE/success"
+    finish_ok "$DETAIL"
 fi
 
 # Verify volume target matches policy (same math as the enforcers).
