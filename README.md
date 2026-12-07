@@ -221,7 +221,7 @@ The master library lives on Google Drive at `gdrive:KidVid/720`. Hetzner
 copies new `*.mp4` / `*.jpg` into the shared library (`$KIDVID_DIR`, flat) every 15
 minutes, and ingest scripts call it immediately after a Drive upload.
 
-Ingest (YouTube, DVD rip, or `scripts/publish-to-drive.sh FILE...`) writes to Drive,
+Ingest (YouTube via `scripts/yt-dlp/kidvid-yt-dlp`, DVD rip, or `scripts/publish-to-drive.sh FILE...`) writes to Drive,
 then Hetzner pulls. Do not scp into the legacy `phone/` / `fire/` queues.
 
 `scripts/push-library-to-ios.sh <phone>` still calls `scripts/stage-480.sh` for a

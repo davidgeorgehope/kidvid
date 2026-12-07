@@ -1,0 +1,59 @@
+#!/bin/bash
+# KidVid YouTube ingest wrapper: always use the pipx yt-dlp, never Homebrew.
+# Prints the resolved binary and version on stderr. Exits 1 if the binary is
+# missing, is a Homebrew keg, or is older than KIDVID_YT_DLP_MAX_AGE_DAYS (21).
+# Usage: kidvid-yt-dlp [yt-dlp args...]
+#        kidvid-yt-dlp            # version check only; prints version on stdout
+# Env:   KIDVID_YT_DLP            default $HOME/.local/bin/yt-dlp
+#        KIDVID_YT_DLP_MAX_AGE_DAYS  default 21
+set -euo pipefail
+
+YT_DLP="${KIDVID_YT_DLP:-$HOME/.local/bin/yt-dlp}"
+MAX_AGE_DAYS="${KIDVID_YT_DLP_MAX_AGE_DAYS:-21}"
+
+die() { echo "kidvid-yt-dlp: $*" >&2; exit 1; }
+
+[[ -n "$YT_DLP" && -x "$YT_DLP" ]] || die "missing executable $YT_DLP (install with: pipx install yt-dlp)"
+
+# Refuse Homebrew prefixes on the given path and on the realpath.
+resolved="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$YT_DLP")"
+is_brew() {
+  case "$1" in
+    /opt/homebrew/*|/usr/local/Cellar/*|/usr/local/opt/*|/opt/local/*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+if is_brew "$YT_DLP" || is_brew "$resolved"; then
+  die "refusing Homebrew yt-dlp at $YT_DLP (-> $resolved); use pipx: pipx install yt-dlp"
+fi
+
+ver="$("$YT_DLP" --version)" || die "failed to get version from $YT_DLP"
+ver="${ver%%$'\n'*}"
+echo "kidvid-yt-dlp: using $YT_DLP ($ver)" >&2
+
+python3 -c '
+import sys
+from datetime import date, datetime
+
+ver, max_age = sys.argv[1], int(sys.argv[2])
+token = ver.strip().split()[0]
+try:
+    released = datetime.strptime(token, "%Y.%m.%d").date()
+except ValueError:
+    sys.stderr.write("kidvid-yt-dlp: unparseable version %r (expected YYYY.MM.DD)\n" % (ver,))
+    sys.exit(1)
+age = (date.today() - released).days
+if age > max_age:
+    sys.stderr.write(
+        "kidvid-yt-dlp: version %s is %d days old (max %d). Run: pipx upgrade yt-dlp\n"
+        % (token, age, max_age)
+    )
+    sys.exit(1)
+' "$ver" "$MAX_AGE_DAYS"
+
+if [[ $# -eq 0 ]]; then
+  printf '%s\n' "$ver"
+  exit 0
+fi
+
+exec "$YT_DLP" "$@"
