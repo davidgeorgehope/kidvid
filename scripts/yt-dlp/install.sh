@@ -71,13 +71,27 @@ if ! launchctl bootstrap "${domain}" "$PLIST" 2>/dev/null; then
 fi
 launchctl print "${domain}/${LABEL}" >/dev/null || die "LaunchAgent ${LABEL} did not load"
 
-if [[ "$UNINSTALL_BREW" == "1" ]] && command -v brew >/dev/null; then
-  if brew list --formula yt-dlp >/dev/null 2>&1; then
+if [[ "$UNINSTALL_BREW" == "1" ]]; then
+  # A --HEAD keg can leave /opt/homebrew/bin/yt-dlp even when
+  # `brew list --formula yt-dlp` no longer reports the package.
+  export HOMEBREW_NO_AUTO_UPDATE=1
+  brew_prefix=""
+  if command -v brew >/dev/null; then
+    brew_prefix="$(brew --prefix 2>/dev/null || true)"
+  fi
+  cellar="${brew_prefix:-/opt/homebrew}/Cellar/yt-dlp"
+  prefix_bin="${brew_prefix:-/opt/homebrew}/bin/yt-dlp"
+  if command -v brew >/dev/null && { brew list --formula yt-dlp >/dev/null 2>&1 || [[ -d "$cellar" ]]; }; then
     echo "kidvid-yt-dlp-install: uninstalling Homebrew yt-dlp (HEAD/stale kegs)"
     brew uninstall --force yt-dlp
   fi
-  if [[ -e /opt/homebrew/bin/yt-dlp ]]; then
-    die "Homebrew yt-dlp still present at /opt/homebrew/bin/yt-dlp after uninstall"
+  if [[ -e "$prefix_bin" || -L "$prefix_bin" ]]; then
+    echo "kidvid-yt-dlp-install: removing leftover $prefix_bin"
+    ls -la "$prefix_bin" >&2
+    rm -f "$prefix_bin"
+  fi
+  if [[ -e "$prefix_bin" || -L "$prefix_bin" ]]; then
+    die "Homebrew yt-dlp still present at $prefix_bin after uninstall"
   fi
 fi
 
