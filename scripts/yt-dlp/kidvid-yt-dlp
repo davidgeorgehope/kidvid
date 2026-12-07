@@ -6,6 +6,7 @@
 #        kidvid-yt-dlp            # version check only; prints version on stdout
 # Env:   KIDVID_YT_DLP            default $HOME/.local/bin/yt-dlp
 #        KIDVID_YT_DLP_MAX_AGE_DAYS  default 21
+#        KIDVID_YT_DLP_TODAY      optional YYYY-MM-DD; freeze "today" for tests
 set -euo pipefail
 
 YT_DLP="${KIDVID_YT_DLP:-$HOME/.local/bin/yt-dlp}"
@@ -36,20 +37,33 @@ import sys
 from datetime import date, datetime
 
 ver, max_age = sys.argv[1], int(sys.argv[2])
+today_s = sys.argv[3]
 token = ver.strip().split()[0]
+parts = token.split(".")
 try:
-    released = datetime.strptime(token, "%Y.%m.%d").date()
+    if len(parts) not in (3, 4):
+        raise ValueError("expected YYYY.MM.DD or YYYY.MM.DD.N")
+    released = datetime.strptime(".".join(parts[:3]), "%Y.%m.%d").date()
+    if len(parts) == 4 and not parts[3].isdigit():
+        raise ValueError("revision must be digits")
 except ValueError:
-    sys.stderr.write("kidvid-yt-dlp: unparseable version %r (expected YYYY.MM.DD)\n" % (ver,))
+    sys.stderr.write(
+        "kidvid-yt-dlp: unparseable version %r (expected YYYY.MM.DD or YYYY.MM.DD.N)\n"
+        % (ver,)
+    )
     sys.exit(1)
-age = (date.today() - released).days
+if today_s:
+    today = datetime.strptime(today_s, "%Y-%m-%d").date()
+else:
+    today = date.today()
+age = (today - released).days
 if age > max_age:
     sys.stderr.write(
         "kidvid-yt-dlp: version %s is %d days old (max %d). Run: pipx upgrade yt-dlp\n"
         % (token, age, max_age)
     )
     sys.exit(1)
-' "$ver" "$MAX_AGE_DAYS"
+' "$ver" "$MAX_AGE_DAYS" "${KIDVID_YT_DLP_TODAY:-}"
 
 if [[ $# -eq 0 ]]; then
   printf '%s\n' "$ver"
