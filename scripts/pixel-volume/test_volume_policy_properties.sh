@@ -46,11 +46,13 @@ next_u31() {
     SEED=$(( (1103515245 * SEED + 12345) & 2147483647 ))
 }
 
+# Sets RAND_VAL in the current shell. Callers must not wrap this in $(...);
+# a command substitution would run next_u31 in a subshell and freeze SEED.
 rand_between() {
     local lo=$1 hi=$2 span
     next_u31
     span=$((hi - lo + 1))
-    printf '%s\n' $((lo + SEED % span))
+    RAND_VAL=$((lo + SEED % span))
 }
 
 spec_clamp_pct() {
@@ -348,9 +350,15 @@ spot_check() {
 }
 
 far_minutes() {
-    local label=$1 sample=0 far normed
+    local label=$1 sample=0 far normed far0="" far1="" far2=""
     while [ "$sample" -lt 3 ]; do
-        far=$(rand_between -20000 20000)
+        rand_between -20000 20000
+        far=$RAND_VAL
+        case $sample in
+            0) far0=$far ;;
+            1) far1=$far ;;
+            2) far2=$far ;;
+        esac
         normed=$(spec_norm "$far")
         assert_eq "$(kidvid_target_percent "$far")" "$(kidvid_target_percent "$normed")" \
             "$label far minute $far matches normalized"
@@ -358,6 +366,10 @@ far_minutes() {
             "$label far dip $far matches normalized"
         sample=$((sample + 1))
     done
+    if [ "$far0" = "$far1" ] && [ "$far1" = "$far2" ]; then
+        echo "FAIL: $label far minutes did not vary (seed frozen at $far0)" >&2
+        fail=$((fail + 1))
+    fi
 }
 
 check_index_grid() {
@@ -622,18 +634,30 @@ assert_eq "$KIDVID_PREFS_LOADED" 0 "plain argument is not prefs"
 spot_check "plain argument"
 
 i=0
+distinct_starts=0
+last_start=""
 while [ "$i" -lt "$RANDOM_POLICIES" ]; do
-    start=$(rand_between -80 180)
-    maxp=$(rand_between -20 150)
-    dip_start=$(rand_between -3000 3000)
-    dip_dur=$(rand_between -20 1600)
-    dip_pct=$(rand_between -30 140)
-    if [ "$(rand_between 0 1)" -eq 1 ]; then
+    rand_between -80 180
+    start=$RAND_VAL
+    rand_between -20 150
+    maxp=$RAND_VAL
+    rand_between -3000 3000
+    dip_start=$RAND_VAL
+    rand_between -20 1600
+    dip_dur=$RAND_VAL
+    rand_between -30 140
+    dip_pct=$RAND_VAL
+    rand_between 0 1
+    if [ "$RAND_VAL" -eq 1 ]; then
         enabled=true
         expect_enabled=1
     else
         enabled=false
         expect_enabled=0
+    fi
+    if [ "$i" -eq 0 ] || [ "$start" != "$last_start" ]; then
+        distinct_starts=$((distinct_starts + 1))
+        last_start=$start
     fi
     write_prefs "$TMP/rand-$i.xml" "$start" "$maxp" "$enabled" "$dip_start" "$dip_dur" "$dip_pct"
     kidvid_load_policy "$TMP/rand-$i.xml"
@@ -651,6 +675,10 @@ while [ "$i" -lt "$RANDOM_POLICIES" ]; do
     fi
     i=$((i + 1))
 done
+if [ "$distinct_starts" -lt 8 ]; then
+    echo "FAIL: random policies reused one starting percent ($distinct_starts distinct runs)" >&2
+    fail=$((fail + 1))
+fi
 
 if [ "$fail" -eq 0 ]; then
     echo "OK: volume_policy.sh property tests passed (seed=$INITIAL_SEED, random policies=$RANDOM_POLICIES, full-day scans=$FULL_SCANS)"
