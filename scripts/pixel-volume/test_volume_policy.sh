@@ -70,6 +70,11 @@ XML
 assert_eq "$(kidvid_target_percent $((23 * 60)))" 70 "disabled dip stays at starting"
 assert_eq "$(kidvid_target_index $((23 * 60)) 25)" 17 "floor(0.7*25)=17"
 
+# Property suite (seeded invariants over the pure policy functions).
+if ! sh "$HERE/test_volume_policy_properties.sh"; then
+    fail=$((fail + 1))
+fi
+
 if [ "$fail" -eq 0 ]; then
     echo "OK: volume_policy.sh tests passed"
     exit 0

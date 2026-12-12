@@ -1,0 +1,50 @@
+# Hermetic unit tests. iOS / Xcode stays on the Mac mini and is not run here.
+#
+# Runner is pinned to Ubuntu 24.04 because app/test.sh looks up JUnit and
+# Hamcrest under /usr/share/java, which is where the Ubuntu junit4 and
+# libhamcrest-java packages install them (junit4.jar, hamcrest-core.jar).
+# JDK 21 matches the -source 8 / -target 8 javac flags in app/test.sh.
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    name: Automated tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Temurin JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Install JUnit 4, Hamcrest, and Python 3
+        run: |
+          sudo DEBIAN_FRONTEND=noninteractive apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y junit4 libhamcrest-java python3
+          test -f /usr/share/java/junit4.jar
+          test -f /usr/share/java/hamcrest-core.jar -o -f /usr/share/java/hamcrest-2.2.jar -o -f /usr/share/java/hamcrest.jar
+          java -version
+          javac -version
+          python3 --version
+
+      # Includes KidVidMigrationPropertyTest.
+      - name: App JUnit tests
+        run: bash app/test.sh
+
+      - name: yt-dlp wrapper tests
+        run: bash scripts/yt-dlp/test-kidvid-yt-dlp.sh
+
+      # Includes scripts/pixel-volume/test_volume_policy_properties.sh.
+      - name: Volume policy tests
+        run: sh scripts/pixel-volume/test_volume_policy.sh
+
+      - name: Shared library server tests
+        run: python3 video-server/test_shared_library.py
