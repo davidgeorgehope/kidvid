@@ -48,3 +48,6 @@ jobs:
 
       - name: Shared library server tests
         run: python3 video-server/test_shared_library.py
+
+      - name: USB auto-sync watcher tests
+        run: bash scripts/usb-sync/test-kidvid-usb-sync.sh
