@@ -364,15 +364,12 @@ def launch_app(udid, bundle, timeout):
 
 # ---------------------------------------------------------------- per-device
 
-def manual_push_running(label):
-    """True if scripts/push-library-to-ios.sh holds its per-phone lock."""
+def manual_lock_path(label):
     status_dir = os.environ.get("KIDVID_IOS_SYNC_STATUS_DIR") or "/tmp/kidvid-ios-sync"
-    lock = os.path.join(status_dir, "%s.lock" % label)
-    try:
-        with open(lock) as f:
-            pid = int(f.read().strip() or "0")
-    except (OSError, ValueError):
-        return False
+    return status_dir, os.path.join(status_dir, "%s.lock" % label)
+
+
+def pid_alive(pid):
     if pid <= 0:
         return False
     try:
@@ -384,12 +381,81 @@ def manual_push_running(label):
         return True
 
 
+def lock_holder(lock):
+    """PID holding lock if alive, else 0 (missing, unreadable or stale)."""
+    try:
+        with open(lock) as f:
+            pid = int(f.read().strip() or "0")
+    except (OSError, ValueError):
+        return 0
+    return pid if pid_alive(pid) else 0
+
+
+def manual_push_running(label):
+    """True if scripts/push-library-to-ios.sh holds its per-phone lock."""
+    return lock_holder(manual_lock_path(label)[1]) != 0
+
+
+def claim_manual_lock(label):
+    """Write our PID into push-library-to-ios.sh's per-phone lock so a manual
+    push started meanwhile sees it and exits. Returns False if someone else
+    holds it. Uses O_EXCL so two claimers cannot both win."""
+    status_dir, lock = manual_lock_path(label)
+    os.makedirs(status_dir, exist_ok=True)
+    for _ in range(2):
+        try:
+            fd = os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        except FileExistsError:
+            if lock_holder(lock):
+                return False
+            try:
+                os.unlink(lock)  # stale lock from a dead process
+            except OSError:
+                return False
+            continue
+        with os.fdopen(fd, "w") as f:
+            f.write(str(os.getpid()))
+        return True
+    return False
+
+
+def release_manual_lock(label):
+    _, lock = manual_lock_path(label)
+    try:
+        with open(lock) as f:
+            pid = int(f.read().strip() or "0")
+        if pid == os.getpid():
+            os.unlink(lock)
+    except (OSError, ValueError):
+        pass
+
+
+def manual_lock_lost(label):
+    """True if the per-phone lock we claimed is now held by another live PID
+    (e.g. a manual push that raced us)."""
+    holder = lock_holder(manual_lock_path(label)[1])
+    return holder not in (0, os.getpid())
+
+
 def handle(cfg, dev, dst, dry, t):
     """Returns new status string."""
     label, udid = dev["label"], dev["udid"]
-    if manual_push_running(label):
+    if dry:
+        if manual_push_running(label):
+            log("%s (%s): manual push-library-to-ios.sh is running; would wait" % (label, udid))
+            return "busy"
+        return _handle(cfg, dev, dst, dry, t)
+    if not claim_manual_lock(label):
         log("%s (%s): manual push-library-to-ios.sh is running; will retry later" % (label, udid))
         return "busy"
+    try:
+        return _handle(cfg, dev, dst, dry, t)
+    finally:
+        release_manual_lock(label)
+
+
+def _handle(cfg, dev, dst, dry, t):
+    label, udid = dev["label"], dev["udid"]
     bundle = cfg.get("bundle_id", "com.kidvid.ios")
     ctimeout = int(cfg.get("command_timeout_sec", 120))
     tag = "%s (%s)" % (label, udid)
@@ -415,6 +481,9 @@ def handle(cfg, dev, dst, dry, t):
             log("%s: DRY-RUN would install %s (%s)" % (tag, cand[0], cand[1]["version"]))
             return "dry-run"
         log("%s: KidVid missing; installing %s (%s build %s)" % (tag, cand[0], cand[1]["version"], cand[1]["build"]))
+        if manual_lock_lost(label):
+            log("%s: manual push started meanwhile; will retry later" % tag)
+            return "busy"
         try:
             run([DEVICECTL(), "device", "install", "app", "--device", udid, cand[0],
                  "--timeout", str(ctimeout * 5)], ctimeout * 5 + 10)
@@ -472,6 +541,9 @@ def handle(cfg, dev, dst, dry, t):
         if not staged_missing:
             log("%s: staging produced none of the %d missing titles" % (tag, len(missing)))
             return "failed"
+        if manual_lock_lost(label):
+            log("%s: manual push started meanwhile; will retry later" % tag)
+            return "busy"
         try:
             copy_additive(udid, bundle, stage_parent, int(cfg.get("sync_timeout_sec", 14400)))
         except CmdError as e:
@@ -480,16 +552,24 @@ def handle(cfg, dev, dst, dry, t):
         # devicectl can return before copied files settle; poll like
         # push-library-to-ios.sh does, up to settle_timeout_sec.
         settle_deadline = time.time() + int(cfg.get("settle_timeout_sec", 600))
+        still = list(staged_missing)
+        locked_during_settle = False
         while True:
-            after = device_videos(udid, bundle, ctimeout)
-            still = [n for n in staged_missing if n not in after or after.get(n)]
+            try:
+                after = device_videos(udid, bundle, ctimeout)
+                still = [n for n in staged_missing if n not in after or after.get(n)]
+                locked_during_settle = False
+            except CmdError as e:
+                # Transient listing failure: keep polling until the deadline.
+                log("%s: listing during settle failed%s: %s" % (tag, " (locked)" if e.locked else "", e))
+                locked_during_settle = e.locked
             if not still or time.time() >= settle_deadline:
                 break
             time.sleep(int(cfg.get("settle_poll_sec", 15)))
         not_staged = [n for n in missing if n not in staged]
         if still or not_staged:
             log("%s: sync incomplete; still missing %d (not staged %d)" % (tag, len(still), len(not_staged)))
-            return "partial"
+            return "locked" if locked_during_settle else "partial"
         log("%s: synced %d titles additively" % (tag, len(staged_missing)))
         try:
             launch_app(udid, bundle, ctimeout)
