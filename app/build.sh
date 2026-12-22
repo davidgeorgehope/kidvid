@@ -43,7 +43,11 @@ if [[ -z "${BT:-}" || ! -x "$BT/aapt2" ]]; then
     exit 1
 fi
 
-PLATFORM="$SDK/platforms/android-30/android.jar"
+PLATFORM=""
+for api in 34 35 33 31 30; do
+    cand="$SDK/platforms/android-$api/android.jar"
+    if [[ -f "$cand" ]]; then PLATFORM="$cand"; break; fi
+done
 if [[ ! -f "$PLATFORM" ]]; then
     echo "ERROR: missing $PLATFORM (sdkmanager \"platforms;android-30\")" >&2
     exit 1
@@ -65,6 +69,11 @@ BIN="$PROJECT/bin"
 rm -rf "$GEN"/* "$OBJ"/* "$BIN"/* 2>/dev/null || true
 mkdir -p "$GEN" "$OBJ" "$BIN"
 
+echo "=== SDK: $SDK"
+echo "=== build-tools: $BT"
+echo "=== platform: $PLATFORM"
+echo "=== project: $PROJECT"
+
 echo "=== Step 1: Compile resources with aapt2 ==="
 "$BT/aapt2" compile --dir "$RES" -o "$BIN/resources.zip"
 
@@ -75,6 +84,8 @@ echo "=== Step 2: Link resources ==="
     --manifest "$PROJECT/AndroidManifest.xml" \
     --java "$GEN" \
     --auto-add-overlay \
+    --min-sdk-version 21 \
+    --target-sdk-version 34 \
     "$BIN/resources.zip"
 
 echo "=== Step 3: Compile Java ==="
@@ -125,9 +136,16 @@ echo "=== Step 8: Sign APK ==="
     --ks-key-alias androiddebugkey \
     --v1-signing-enabled true \
     --v2-signing-enabled true \
+    --min-sdk-version 21 \
     --out "$PROJECT/kidvid.apk" \
     "$BIN/kidvid.aligned.apk"
 
+OUT_DIR="$HOME/.openclaw/workspace/kidvid"
+mkdir -p "$OUT_DIR"
+cp "$PROJECT/kidvid.apk" "$OUT_DIR/kidvid-tablet.apk"
+cp "$PROJECT/kidvid.apk" "$OUT_DIR/kidvid.apk"
+
 echo ""
 echo "=== BUILD SUCCESS ==="
-ls -lh "$PROJECT/kidvid.apk"
+echo "minSdkVersion=21  targetSdkVersion=34  screenOrientation=sensor"
+ls -lh "$PROJECT/kidvid.apk" "$OUT_DIR/kidvid-tablet.apk"

@@ -103,9 +103,11 @@ Debug keystore: `app/debug.keystore`
 
 ## The CLI Tool
 
-Located in `kidvid-cli/` — manages content on the phone over WiFi.
+Located in `kidvid-cli/` — manages content over ADB. Always uses `adb -s SERIAL`
+(or that device's saved ip:5555). Bare commands target the **phone**.
 
 ```bash
+# Phone (default)
 kidvid-cli/kidvid search "sesame street"
 kidvid-cli/kidvid add <internet-archive-url>
 kidvid-cli/kidvid sync
@@ -114,7 +116,6 @@ kidvid-cli/kidvid status
 kidvid-cli/kidvid launch
 kidvid-cli/kidvid reboot
 kidvid-cli/kidvid connect
-```
 
 Requires ADB over WiFi set up on the device.
 
@@ -151,6 +152,10 @@ adb connect 192.168.87.32:5555
 # Or:
 kidvid-cli/kidvid connect
 kidvid-cli/kidvid status
+
+# Tablet
+kidvid-cli/kidvid tablet connect
+kidvid-cli/kidvid tablet status
 ```
 
 ## The Story

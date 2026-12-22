@@ -21,9 +21,11 @@ import org.json.JSONObject;
 
 import java.io.BufferedReader;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
 import java.net.HttpURLConnection;
 import java.net.InetAddress;
 import java.net.URL;
@@ -52,6 +54,10 @@ public class SyncService extends Service {
 
     // Remote HTTPS server (Cloudflare tunnel to Hetzner)
     private static final String REMOTE_SERVER_URL = "https://files.signal.observer";
+
+    // Hardware serials from adb / Build.SERIAL (Pixel vs Fire HD).
+    private static final String SERIAL_PHONE = "26141JEGR16943";
+    private static final String SERIAL_FIRE = "G001NW0511930EXN";
 
     // Where videos live — internal storage first (SD card has EPERM on Android 11)
     private static final String[] VIDEO_DIRS = {
@@ -155,11 +161,31 @@ public class SyncService extends Service {
 
         long triggerAt = SystemClock.elapsedRealtime() + SYNC_INTERVAL_MS;
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            alarmManager.setExactAndAllowWhileIdle(
-                AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
-        } else {
-            alarmManager.setExact(
+        boolean canExact = true;
+        if (Build.VERSION.SDK_INT >= 31) {
+            try {
+                java.lang.reflect.Method m = alarmManager.getClass().getMethod("canScheduleExactAlarms");
+                Object r = m.invoke(alarmManager);
+                canExact = !(r instanceof Boolean) || ((Boolean) r).booleanValue();
+            } catch (Exception ignored) {
+                canExact = true;
+            }
+        }
+
+        try {
+            if (canExact && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                alarmManager.setExactAndAllowWhileIdle(
+                    AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
+            } else if (canExact) {
+                alarmManager.setExact(
+                    AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
+            } else {
+                alarmManager.setAndAllowWhileIdle(
+                    AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
+            }
+        } catch (SecurityException e) {
+            Log.w(TAG, "Exact alarm blocked, falling back", e);
+            alarmManager.setAndAllowWhileIdle(
                 AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
         }
         Log.i(TAG, "Next sync scheduled in 15 minutes (exact, survives Doze)");
@@ -179,18 +205,25 @@ public class SyncService extends Service {
         }
         Log.i(TAG, "Using video dir: " + videoDir);
 
+        String device = getDeviceQueue();
+        Log.i(TAG, "Using device queue: " + device);
+
         // Try remote HTTPS server first
         String baseUrl = null;
         boolean isRemote = false;
 
         Log.i(TAG, "Trying remote server: " + REMOTE_SERVER_URL);
-        String remoteJson = httpGet(REMOTE_SERVER_URL + "/videos");
+        String remoteJson = httpGet(withDevice(REMOTE_SERVER_URL + "/videos", device));
+        if (remoteJson == null) {
+            Log.w(TAG, "Remote list timed out, retrying once");
+            remoteJson = httpGet(withDevice(REMOTE_SERVER_URL + "/videos", device));
+        }
         if (remoteJson != null) {
             baseUrl = REMOTE_SERVER_URL;
             isRemote = true;
-            Log.i(TAG, "Connected to remote server");
+            Log.i(TAG, "Connected to remote server (device=" + device + ")");
         } else {
-            // Fall back to mDNS discovery
+            // Fall back to mDNS discovery (local server has no device queues)
             Log.i(TAG, "Remote server unavailable, trying mDNS...");
             if (discoverServer()) {
                 baseUrl = "http://" + serverHost + ":" + serverPort;
@@ -216,25 +249,35 @@ public class SyncService extends Service {
                 long size = v.getLong("size");
                 serverFiles.add(name);
 
-                // Build full URL (server returns relative paths)
-                String fullUrl = baseUrl + url;
+                // Server may return a relative path or an absolute URL.
+                // Never prefix an already-absolute URL (that produced ":8642http:").
+                String fullUrl = resolveUrl(baseUrl, url);
+                if (isRemote) {
+                    fullUrl = withDevice(fullUrl, device);
+                }
 
                 File localFile = new File(videoDir, name);
                 if (localFile.exists() && localFile.length() == size) {
                     Log.d(TAG, "Already have: " + name);
                     // If remote, delete from server since we already have it
                     if (isRemote) {
-                        deleteFromServer(baseUrl + "/videos/" + name);
+                        deleteFromServer(withDevice(baseUrl + "/videos/" + name, device));
                     }
                     continue;
                 }
 
                 Log.i(TAG, "Downloading: " + name + " (" + (size / 1024 / 1024) + " MB)");
-                boolean downloaded = downloadFile(fullUrl, localFile);
+                boolean downloaded = downloadFile(fullUrl, localFile, size);
 
-                // After successful download from remote, delete from server
-                if (downloaded && isRemote) {
-                    deleteFromServer(baseUrl + "/videos/" + name);
+                if (downloaded && localFile.exists() && localFile.length() == size) {
+                    appendPin(name);
+                    if (isRemote) {
+                        deleteFromServer(withDevice(baseUrl + "/videos/" + name, device));
+                    }
+                } else if (downloaded) {
+                    Log.e(TAG, "Truncated download, not deleting server copy: " + name
+                        + " local=" + localFile.length() + " expected=" + size);
+                    localFile.delete();
                 }
             }
 
@@ -343,27 +386,19 @@ public class SyncService extends Service {
     }
 
     /**
-     * Find the first writable video directory.
-     * Android 11 scoped storage blocks writes to shared/SD storage from services.
-     * Use app-specific external storage as primary (no permissions needed).
+     * Prefer /sdcard/kidvid/videos so USB and sync share one library.
+     * Fall back to app-specific storage if shared storage is not writable
+     * (Android 11+ scoped storage on some phones).
      */
     private String findVideoDir() {
-        // Try app-specific external storage first (no permissions needed, survives app updates)
-        File appExtDir = new File(getExternalFilesDir(null), "videos");
-        if (appExtDir.exists() || appExtDir.mkdirs()) {
-            Log.i(TAG, "Using app-specific external storage: " + appExtDir.getAbsolutePath());
-            return appExtDir.getAbsolutePath() + "/";
-        }
-
-        // Fallback to configured paths
         for (String path : VIDEO_DIRS) {
             File dir = new File(path);
             if (dir.exists() && dir.canWrite()) {
-                // Test actual write
                 try {
                     File test = new File(dir, ".write_test");
                     if (test.createNewFile()) {
                         test.delete();
+                        Log.i(TAG, "Using shared video dir: " + path);
                         return path;
                     }
                 } catch (Exception e) {
@@ -372,13 +407,82 @@ public class SyncService extends Service {
             }
         }
 
-        // Last resort: app internal storage
+        File appExtDir = new File(getExternalFilesDir(null), "videos");
+        if (appExtDir.exists() || appExtDir.mkdirs()) {
+            Log.i(TAG, "Using app-specific external storage: " + appExtDir.getAbsolutePath());
+            return appExtDir.getAbsolutePath() + "/";
+        }
+
         File intDir = new File(getFilesDir(), "videos");
         if (intDir.exists() || intDir.mkdirs()) {
+            Log.i(TAG, "Using app internal storage: " + intDir.getAbsolutePath());
             return intDir.getAbsolutePath() + "/";
         }
 
         return null;
+    }
+
+    /**
+     * Pixel serial → phone queue; Fire serial → fire queue.
+     * Unknown serial: Amazon manufacturer (Fire OS) → fire, else phone,
+     * so Fire never silently shares the unadorned /videos phone inbox.
+     */
+    private String getDeviceQueue() {
+        String serial = readHardwareSerial();
+        if (SERIAL_FIRE.equals(serial)) {
+            return "fire";
+        }
+        if (SERIAL_PHONE.equals(serial)) {
+            return "phone";
+        }
+        String manufacturer = Build.MANUFACTURER != null ? Build.MANUFACTURER : "";
+        String brand = Build.BRAND != null ? Build.BRAND : "";
+        boolean amazon = manufacturer.equalsIgnoreCase("Amazon")
+                || brand.equalsIgnoreCase("Amazon");
+        String device = amazon ? "fire" : "phone";
+        Log.w(TAG, "Unrecognized serial, manufacturer=" + manufacturer
+                + " brand=" + brand + " → device=" + device);
+        return device;
+    }
+
+    /** Build.SERIAL / Build.getSerial() only — no ANDROID_ID. */
+    private String readHardwareSerial() {
+        String serial = null;
+        if (Build.VERSION.SDK_INT >= 26) {
+            try {
+                serial = Build.getSerial();
+            } catch (SecurityException e) {
+                Log.w(TAG, "Build.getSerial() blocked, falling back to Build.SERIAL");
+            }
+        }
+        if (serial == null || serial.length() == 0 || "unknown".equalsIgnoreCase(serial)) {
+            try {
+                serial = Build.SERIAL;
+            } catch (Exception ignored) {
+            }
+        }
+        if (serial == null) {
+            return "";
+        }
+        return serial;
+    }
+
+    private String resolveUrl(String baseUrl, String url) {
+        if (url == null) return baseUrl;
+        if (url.startsWith("http://") || url.startsWith("https://")) {
+            return url;
+        }
+        if (url.startsWith("/")) {
+            return baseUrl + url;
+        }
+        return baseUrl + "/" + url;
+    }
+
+    private String withDevice(String urlStr, String device) {
+        if (urlStr.indexOf('?') >= 0) {
+            return urlStr + "&device=" + device;
+        }
+        return urlStr + "?device=" + device;
     }
 
     /**
@@ -388,8 +492,8 @@ public class SyncService extends Service {
         try {
             URL url = new URL(urlStr);
             HttpURLConnection conn = (HttpURLConnection) url.openConnection();
-            conn.setConnectTimeout(10000);
-            conn.setReadTimeout(30000);
+            conn.setConnectTimeout(20000);
+            conn.setReadTimeout(60000);
             conn.setRequestMethod("GET");
 
             if (conn.getResponseCode() != 200) {
@@ -416,13 +520,13 @@ public class SyncService extends Service {
      * Download a file from URL to local path. Returns true on success.
      * Uses generous timeouts for large video files over mobile/WiFi.
      */
-    private boolean downloadFile(String urlStr, File dest) {
+    private boolean downloadFile(String urlStr, File dest, long expectedSize) {
         File tmp = new File(dest.getAbsolutePath() + ".tmp");
         try {
             URL url = new URL(urlStr);
             HttpURLConnection conn = (HttpURLConnection) url.openConnection();
-            conn.setConnectTimeout(15000);
-            conn.setReadTimeout(5 * 60 * 1000); // 5 min read timeout for large files
+            conn.setConnectTimeout(20000);
+            conn.setReadTimeout(30 * 60 * 1000); // 30 min for ~1GB movie rips
 
             InputStream in = conn.getInputStream();
             FileOutputStream out = new FileOutputStream(tmp);
@@ -437,6 +541,11 @@ public class SyncService extends Service {
             in.close();
             conn.disconnect();
 
+            if (expectedSize > 0 && total != expectedSize) {
+                Log.e(TAG, "Size mismatch for " + dest.getName() + ": got " + total + " expected " + expectedSize);
+                tmp.delete();
+                return false;
+            }
             if (tmp.renameTo(dest)) {
                 Log.i(TAG, "Downloaded: " + dest.getName() + " (" + (total / 1024 / 1024) + " MB)");
                 return true;
@@ -449,6 +558,41 @@ public class SyncService extends Service {
             Log.e(TAG, "Download failed: " + dest.getName(), e);
             tmp.delete();
             return false;
+        }
+    }
+
+    private void appendPin(String name) {
+        File ext = getExternalFilesDir(null);
+        File[] files = new File[] {
+            ext != null ? new File(ext, "pins.json") : null,
+            new File("/sdcard/kidvid/pins.json")
+        };
+        for (File pinFile : files) {
+            if (pinFile == null) continue;
+            try {
+                JSONArray arr = new JSONArray();
+                if (pinFile.exists() && pinFile.length() > 0) {
+                    FileInputStream in = new FileInputStream(pinFile);
+                    byte[] data = new byte[(int) pinFile.length()];
+                    in.read(data);
+                    in.close();
+                    String content = new String(data, StandardCharsets.UTF_8).trim();
+                    if (!content.isEmpty()) arr = new JSONArray(content);
+                }
+                JSONArray next = new JSONArray();
+                next.put(name);
+                for (int i = 0; i < arr.length(); i++) {
+                    String existing = arr.getString(i);
+                    if (!existing.equals(name)) next.put(existing);
+                }
+                File parent = pinFile.getParentFile();
+                if (parent != null) parent.mkdirs();
+                FileOutputStream out = new FileOutputStream(pinFile);
+                out.write(next.toString().getBytes(StandardCharsets.UTF_8));
+                out.close();
+            } catch (Exception e) {
+                Log.w(TAG, "pin write failed: " + pinFile, e);
+            }
         }
     }
 

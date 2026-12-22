@@ -30,6 +30,9 @@ PACKAGES=(
   com.amazon.alexa.mode
   com.amazon.tahoe
   com.amazon.windowshop
+  com.kingsoft.office.amz
+  com.android.documentsui
+  com.amazon.cloud9.kids
 )
 
 for pkg in "${PACKAGES[@]}"; do

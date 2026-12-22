@@ -8,11 +8,14 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.media.MediaMetadataRetriever;
+import android.media.ThumbnailUtils;
 import android.media.MediaPlayer;
 import android.net.Uri;
 import android.os.Build;
+import android.provider.MediaStore;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -44,9 +47,14 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Calendar;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -64,12 +72,15 @@ public class MainActivity extends Activity {
     private boolean isPaused = false;
     private boolean browserVisible = false;
 
+    // Prefer internal /sdcard/kidvid (Fire HD 10 Plus has no phone-style SD card)
+    // then known phone SD paths. loadVideoList() also scans /storage/*/kidvid/videos
+    // and app-specific external storage. Do not change this fallback order.
     private static final String KIDVID_DIR = "/sdcard/kidvid/";
     private static final String VIDEOS_DIR = KIDVID_DIR + "videos/";
     private static final String MANIFEST_FILE = KIDVID_DIR + "manifest.json";
 
     private static final String[] SD_PATHS = {
-        "/storage/AE60-81BC/kidvid/",
+        "/storage/AE60-81BC/kidvid/",  // Moto G Pure microSD — unused on the Fire tablet
     };
 
     private String activeVideosDir = VIDEOS_DIR;
@@ -81,8 +92,14 @@ public class MainActivity extends Activity {
     private Handler seekHandler = new Handler(Looper.getMainLooper());
     private boolean userSeeking = false;
 
+    // Night quiet hours: 10pm-7am local, 50% volume vs daytime
+    private Handler volumeHandler = new Handler(Looper.getMainLooper());
+    private Runnable volumeRunnable;
+
     // Thumbnail cache
     private Map<String, Bitmap> thumbnailCache = new HashMap<>();
+    private Set<String> thumbnailInFlight = Collections.synchronizedSet(new HashSet<String>());
+    private static final int THUMB_MAX_DIM = 480;
     private ExecutorService thumbExecutor = Executors.newFixedThreadPool(2);
 
     // Browse button
@@ -172,6 +189,7 @@ public class MainActivity extends Activity {
 
         // Start background sync service
         SyncService.schedule(this);
+        startVolumeWatcher();
     }
 
     /**
@@ -517,32 +535,43 @@ public class MainActivity extends Activity {
             label.setText(title);
             cell.setBackgroundColor(position == currentIndex ? Color.argb(100, 100, 100, 255) : Color.argb(60, 255, 255, 255));
 
-            if (thumbnailCache.containsKey(path)) {
-                Bitmap bmp = thumbnailCache.get(path);
-                if (bmp != null) thumb.setImageBitmap(bmp);
-                else thumb.setBackgroundColor(Color.DKGRAY);
-            } else {
-                thumb.setBackgroundColor(Color.DKGRAY);
+            // Always clear recycled views so stale thumbs don't stick.
+            thumb.setImageBitmap(null);
+            thumb.setBackgroundColor(Color.DKGRAY);
+            cell.setTag(path);
+
+            Bitmap cached = thumbnailCache.get(path);
+            if (cached != null) {
+                thumb.setImageBitmap(cached);
+                thumb.setBackgroundColor(Color.TRANSPARENT);
+            } else if (thumbnailInFlight.add(path)) {
                 final ImageView thumbRef = thumb;
                 final String thumbPath = path;
                 thumbExecutor.execute(new Runnable() {
                     @Override
                     public void run() {
+                        Bitmap extracted = null;
                         try {
-                            MediaMetadataRetriever mmr = new MediaMetadataRetriever();
-                            mmr.setDataSource(thumbPath);
-                            final Bitmap bmp = mmr.getFrameAtTime(5000000);
-                            mmr.release();
-                            thumbnailCache.put(thumbPath, bmp);
-                            runOnUiThread(new Runnable() {
-                                @Override
-                                public void run() {
-                                    if (bmp != null) thumbRef.setImageBitmap(bmp);
-                                }
-                            });
-                        } catch (Exception e) {
-                            thumbnailCache.put(thumbPath, null);
+                            extracted = extractThumbnail(thumbPath);
+                        } catch (Exception ignored) {
+                            extracted = null;
                         }
+                        final Bitmap bmp = extracted;
+                        thumbnailInFlight.remove(thumbPath);
+                        if (bmp != null) {
+                            thumbnailCache.put(thumbPath, bmp);
+                        }
+                        runOnUiThread(new Runnable() {
+                            @Override
+                            public void run() {
+                                View parent = (View) thumbRef.getParent();
+                                Object bound = parent != null ? parent.getTag() : null;
+                                if (bmp != null && thumbPath.equals(bound)) {
+                                    thumbRef.setImageBitmap(bmp);
+                                    thumbRef.setBackgroundColor(Color.TRANSPARENT);
+                                }
+                            }
+                        });
                     }
                 });
             }
@@ -577,6 +606,7 @@ public class MainActivity extends Activity {
             public void onPrepared(MediaPlayer mp) {
                 currentPlayer = mp;
                 mp.setLooping(true);
+                applyPlaybackVolume();
                 mp.start();
             }
         });
@@ -701,23 +731,30 @@ public class MainActivity extends Activity {
         activeManifest = MANIFEST_FILE;
     }
 
+    private static class VideoItem {
+        String path;
+        String title;
+        String filename;
+        long mtime;
+        long size;
+        boolean pinned;
+    }
+
     private void loadVideoList() {
         videoFiles.clear();
         videoTitles.clear();
 
-        // Build a title lookup from all manifest files
         Map<String, String> titleMap = new HashMap<>();
+        Set<String> pinnedNames = loadPinnedNames();
         List<String> videoDirs = new ArrayList<>();
 
-        // Collect all video directories
         for (String sdPath : SD_PATHS) {
             File sdVids = new File(sdPath + "videos/");
             if (sdVids.exists() && sdVids.isDirectory()) {
                 videoDirs.add(sdVids.getAbsolutePath());
-                loadManifestTitles(new File(sdPath + "manifest.json"), titleMap);
+                loadManifestTitles(new File(sdPath + "manifest.json"), titleMap, pinnedNames);
             }
         }
-        // Scan /storage/ for additional mounts
         File storage = new File("/storage/");
         if (storage.exists()) {
             File[] mounts = storage.listFiles();
@@ -728,54 +765,104 @@ public class MainActivity extends Activity {
                     String path = sdVids.getAbsolutePath();
                     if (sdVids.exists() && sdVids.isDirectory() && !videoDirs.contains(path)) {
                         videoDirs.add(path);
-                        loadManifestTitles(new File(mount, "kidvid/manifest.json"), titleMap);
+                        loadManifestTitles(new File(mount, "kidvid/manifest.json"), titleMap, pinnedNames);
                     }
                 }
             }
         }
-        // Always include internal storage
         File internalVids = new File(VIDEOS_DIR);
         if (internalVids.exists() && internalVids.isDirectory() && !videoDirs.contains(internalVids.getAbsolutePath())) {
             videoDirs.add(internalVids.getAbsolutePath());
-            loadManifestTitles(new File(MANIFEST_FILE), titleMap);
+            loadManifestTitles(new File(MANIFEST_FILE), titleMap, pinnedNames);
         }
 
-        // Also scan app-specific external storage (where SyncService downloads to)
-        File appExtVids = new File(getExternalFilesDir(null), "videos");
-        if (appExtVids.exists() && appExtVids.isDirectory() && !videoDirs.contains(appExtVids.getAbsolutePath())) {
+        File appExt = getExternalFilesDir(null);
+        File appExtVids = appExt != null ? new File(appExt, "videos") : null;
+        if (appExtVids != null && appExtVids.exists() && appExtVids.isDirectory()
+                && !videoDirs.contains(appExtVids.getAbsolutePath())) {
             videoDirs.add(appExtVids.getAbsolutePath());
+            loadManifestTitles(new File(appExt, "manifest.json"), titleMap, pinnedNames);
+        }
+        File intVids = new File(getFilesDir(), "videos");
+        if (intVids.exists() && intVids.isDirectory()
+                && !videoDirs.contains(intVids.getAbsolutePath())) {
+            videoDirs.add(intVids.getAbsolutePath());
         }
 
-        // Scan all directories for video files
+        List<VideoItem> items = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
         for (String dirPath : videoDirs) {
             File dir = new File(dirPath);
             File[] files = dir.listFiles();
-            if (files != null) {
-                java.util.Arrays.sort(files);
-                for (File f : files) {
-                    String name = f.getName().toLowerCase();
-                    if (name.endsWith(".mp4") || name.endsWith(".mkv") || name.endsWith(".webm") || name.endsWith(".3gp")) {
-                        String absPath = f.getAbsolutePath();
-                        if (!videoFiles.contains(absPath)) {
-                            videoFiles.add(absPath);
-                            String title = titleMap.get(f.getName());
-                            if (title == null) {
-                                title = f.getName().replaceAll("\\.[^.]+$", "").replace("_", " ").replace("-", " ");
-                            }
-                            videoTitles.add(title);
-                        }
-                    }
+            if (files == null) continue;
+            for (File f : files) {
+                String lower = f.getName().toLowerCase();
+                if (!(lower.endsWith(".mp4") || lower.endsWith(".mkv") || lower.endsWith(".webm") || lower.endsWith(".3gp"))) {
+                    continue;
                 }
+                String absPath = f.getAbsolutePath();
+                String seenKey = f.getName().toLowerCase();
+                if (!seen.add(seenKey)) continue;
+                VideoItem item = new VideoItem();
+                item.path = absPath;
+                item.filename = f.getName();
+                item.mtime = f.lastModified();
+                item.size = f.length();
+                item.pinned = pinnedNames.contains(f.getName()) || item.size >= 80L * 1024 * 1024;
+                String title = titleMap.get(f.getName());
+                if (title == null) {
+                    title = f.getName().replaceAll("\\.[^.]+$", "").replace("_", " ").replace("-", " ");
+                }
+                item.title = title;
+                items.add(item);
             }
         }
 
-        // Update activeVideosDir to first directory that has videos
+        Collections.sort(items, new Comparator<VideoItem>() {
+            @Override
+            public int compare(VideoItem a, VideoItem b) {
+                if (a.pinned != b.pinned) return a.pinned ? -1 : 1;
+                if (a.pinned && b.pinned) return Long.compare(b.size, a.size);
+                return a.title.compareToIgnoreCase(b.title);
+            }
+        });
+
+        for (VideoItem item : items) {
+            videoFiles.add(item.path);
+            videoTitles.add(item.title);
+        }
+
         if (!videoDirs.isEmpty()) {
             activeVideosDir = videoDirs.get(0) + "/";
         }
     }
 
-    private void loadManifestTitles(File manifest, Map<String, String> titleMap) {
+    private Set<String> loadPinnedNames() {
+        Set<String> pinned = new HashSet<>();
+        loadPinFile(new File("/sdcard/kidvid/pins.json"), pinned);
+        File ext = getExternalFilesDir(null);
+        if (ext != null) loadPinFile(new File(ext, "pins.json"), pinned);
+        return pinned;
+    }
+
+    private void loadPinFile(File file, Set<String> pinned) {
+        if (file == null || !file.exists()) return;
+        try {
+            FileInputStream fis = new FileInputStream(file);
+            byte[] data = new byte[(int) file.length()];
+            fis.read(data);
+            fis.close();
+            String content = new String(data, StandardCharsets.UTF_8).trim();
+            if (content.isEmpty()) return;
+            JSONArray arr = new JSONArray(content);
+            for (int i = 0; i < arr.length(); i++) {
+                pinned.add(arr.getString(i));
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void loadManifestTitles(File manifest, Map<String, String> titleMap, Set<String> pinnedNames) {
         if (!manifest.exists()) return;
         try {
             FileInputStream fis = new FileInputStream(manifest);
@@ -798,6 +885,9 @@ public class MainActivity extends Activity {
                 if (title != null) {
                     titleMap.put(filename, title);
                 }
+                if (v.optBoolean("pinned", false) || "youtube".equalsIgnoreCase(v.optString("source", ""))) {
+                    pinnedNames.add(filename);
+                }
             }
         } catch (Exception e) {
             // Ignore bad manifest - we'll generate titles from filenames
@@ -816,6 +906,113 @@ public class MainActivity extends Activity {
         if (!videoFiles.isEmpty()) {
             playVideo(currentIndex);
         }
+    }
+
+    private boolean isQuietHours() {
+        int hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY);
+        return hour >= 22 || hour < 7;
+    }
+
+    private void applyPlaybackVolume() {
+        if (currentPlayer == null) return;
+        try {
+            float vol = isQuietHours() ? 0.5f : 1.0f;
+            currentPlayer.setVolume(vol, vol);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void startVolumeWatcher() {
+        if (volumeRunnable != null) return;
+        volumeRunnable = new Runnable() {
+            @Override
+            public void run() {
+                applyPlaybackVolume();
+                volumeHandler.postDelayed(this, 60000);
+            }
+        };
+        volumeHandler.postDelayed(volumeRunnable, 60000);
+    }
+
+
+    private Bitmap extractThumbnail(String path) {
+        Bitmap bmp = null;
+
+        // a. Sidecar stills: next to the video, and always /sdcard/kidvid/videos
+        try {
+            File video = new File(path);
+            String name = video.getName();
+            int dot = name.lastIndexOf('.');
+            String stem = dot > 0 ? name.substring(0, dot) : name;
+            File[] dirs = new File[] {
+                video.getParentFile(),
+                new File("/sdcard/kidvid/videos"),
+                new File("/storage/emulated/0/kidvid/videos")
+            };
+            for (int d = 0; d < dirs.length && bmp == null; d++) {
+                if (dirs[d] == null) continue;
+                File jpg = new File(dirs[d], stem + ".jpg");
+                File png = new File(dirs[d], stem + ".png");
+                if (jpg.isFile()) bmp = BitmapFactory.decodeFile(jpg.getAbsolutePath());
+                if (bmp == null && png.isFile()) bmp = BitmapFactory.decodeFile(png.getAbsolutePath());
+            }
+        } catch (Exception ignored) {
+            bmp = null;
+        }
+
+        // b. ThumbnailUtils (Fire OS 7 / Android 9)
+        if (bmp == null) {
+            try {
+                bmp = ThumbnailUtils.createVideoThumbnail(path, MediaStore.Images.Thumbnails.MINI_KIND);
+            } catch (Exception ignored) {
+                bmp = null;
+            }
+        }
+
+        // c. MediaMetadataRetriever at several timestamps (short clips fail at 5s)
+        if (bmp == null) {
+            MediaMetadataRetriever mmr = new MediaMetadataRetriever();
+            try {
+                mmr.setDataSource(path);
+                long[] times = new long[] {1000000L, 0L, 3000000L, 10000000L, 30000000L};
+                for (int i = 0; i < times.length; i++) {
+                    try {
+                        bmp = mmr.getFrameAtTime(times[i], MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
+                    } catch (Exception ignored) {
+                        bmp = null;
+                    }
+                    if (bmp != null) break;
+                }
+            } catch (Exception ignored) {
+                bmp = null;
+            } finally {
+                try {
+                    mmr.release();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+
+        // d. Cap max dimension at 480px to avoid Fire OOM
+        if (bmp != null) {
+            bmp = scaleThumbnail(bmp);
+        }
+        return bmp;
+    }
+
+    private Bitmap scaleThumbnail(Bitmap bmp) {
+        int w = bmp.getWidth();
+        int h = bmp.getHeight();
+        int max = Math.max(w, h);
+        if (max <= THUMB_MAX_DIM) return bmp;
+        float scale = (float) THUMB_MAX_DIM / (float) max;
+        int nw = Math.max(1, Math.round(w * scale));
+        int nh = Math.max(1, Math.round(h * scale));
+        Bitmap scaled = Bitmap.createScaledBitmap(bmp, nw, nh, true);
+        if (scaled != bmp) {
+            bmp.recycle();
+        }
+        return scaled;
     }
 
     private void hideSystemUI() {
@@ -869,6 +1066,7 @@ public class MainActivity extends Activity {
         if (!parentExitRequested) {
             pinScreen();
         }
+        applyPlaybackVolume();
         if (videoView != null && !videoView.isPlaying() && !isPaused && !browserVisible) {
             videoView.start();
         }
@@ -879,6 +1077,7 @@ public class MainActivity extends Activity {
         stickyHandler.removeCallbacks(stickyReturnRunnable);
         super.onDestroy();
         seekHandler.removeCallbacksAndMessages(null);
+        volumeHandler.removeCallbacksAndMessages(null);
         thumbExecutor.shutdownNow();
     }
 }
