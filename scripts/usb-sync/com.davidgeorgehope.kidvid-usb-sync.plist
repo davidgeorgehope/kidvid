@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.davidgeorgehope.kidvid-usb-sync</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/python3</string>
+    <string>/Users/davidhope/Library/Application Support/kidvid-usb-sync/kidvid-usb-sync.py</string>
+    <string>--once</string>
+  </array>
+  <key>StartInterval</key>
+  <integer>15</integer>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>LowPriorityIO</key>
+  <true/>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>KIDVID_USB_REPO</key>
+    <string>/Users/davidhope/workspace/kidvid</string>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>/Users/davidhope/Library/Logs/kidvid-usb-sync.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/davidhope/Library/Logs/kidvid-usb-sync.err.log</string>
+</dict>
+</plist>

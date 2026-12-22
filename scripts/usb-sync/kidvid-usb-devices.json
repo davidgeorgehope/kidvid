@@ -1,0 +1,37 @@
+{
+  "_comment": "KidVid USB auto-sync allowlist. Only UDIDs listed here are ever touched. Never add David's personal phones (iPhone Duo, iPhone 16 Pro) or Android devices. Android KidVid (moto g 2026) is frozen as-is by David's rule.",
+  "bundle_id": "com.kidvid.ios",
+  "locked_retry_sec": 60,
+  "failed_retry_sec": 900,
+  "command_timeout_sec": 120,
+  "sync_timeout_sec": 14400,
+  "devices": [
+    {
+      "udid": "00008120-0014709A26F0E01E",
+      "label": "silver",
+      "platform": "ios",
+      "list": "lists/silver.txt",
+      "auto_install": true,
+      "sync": true
+    },
+    {
+      "udid": "00008110-001C60163CD0201E",
+      "label": "red",
+      "platform": "ios",
+      "list": "lists/red.txt",
+      "auto_install": true,
+      "sync": true
+    },
+    {
+      "udid": "00008110-000579922179A01E",
+      "label": "yellow",
+      "platform": "ios",
+      "list": "lists/yellow.txt",
+      "auto_install": true,
+      "sync": true
+    }
+  ],
+  "install_app_candidates": [
+    "~/kidvid-dd-pr6/Build/Products/Debug-iphoneos/KidVid.app"
+  ]
+}

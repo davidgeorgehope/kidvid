@@ -244,3 +244,36 @@ mini's shutdown-stall reports.
 
 - Plist moved (not deleted) to `~/Library/LaunchAgents/disabled/com.kidvid.device-watcher.plist`.
 - Re-enable: `mv ~/Library/LaunchAgents/disabled/com.kidvid.device-watcher.plist ~/Library/LaunchAgents/ && launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.kidvid.device-watcher.plist`
+
+## Mac mini USB auto-sync LaunchAgent
+
+`scripts/usb-sync/` installs and tops up KidVid on allowlisted KidVid iPhones
+when they are plugged into the Mac mini over USB.
+
+- Trigger: LaunchAgent `com.davidgeorgehope.kidvid-usb-sync` runs
+  `kidvid-usb-sync.py --once` every 15 s (`StartInterval`). Each pass lists
+  USB-attached iOS devices with `idevice_id -l` (USB only, so Wi-Fi paired
+  devices are never seen) and exits. No `adb`, no resident daemon.
+- Allowlist: `kidvid-usb-devices.json` maps UDID to label, list, `auto_install`
+  and `sync`. Silver, Red and Yellow are listed (from the old device-watcher
+  allowlist and `push-library-to-ios.sh`). Any other USB device, including
+  David's iPhone Duo, is ignored and logged once. Android is never handled.
+- Install: if `com.kidvid.ios` is missing and `auto_install` is on, installs the
+  newest non-expired signed `KidVid.app` from `install_app_candidates` with
+  `devicectl device install app`. An installed app is never replaced or
+  downgraded.
+- Sync: additive top-up. Titles in `lists/<label>.txt` missing from
+  `Documents/kidvid/videos` are staged at 480p by `scripts/stage-480.sh` and
+  copied with `devicectl device copy to --remove-existing-content false`.
+  Nothing on the phone is deleted. (`push-library-to-ios.sh` replaces the whole
+  Documents folder, so it stays a manual tool.)
+- Debounce: a device is handled once per attach. It is handled again after
+  unplug and replug, when its list or source files change, or when a locked
+  (retry 60 s) or failed (retry 15 min) attempt is due. Passes are serialized
+  with an `flock` lock.
+- Logs: `~/Library/Logs/kidvid-usb-sync.log` plus launchd stdout/stderr
+  `~/Library/Logs/kidvid-usb-sync.{out,err}.log`.
+- Runtime copy: `~/Library/Application Support/kidvid-usb-sync/`, installed by
+  `scripts/usb-sync/install-launchagent.sh`.
+- Manual: `kidvid-usb-sync.py --once --dry-run`, `--status`, `--forget UDID`.
+- Tests: `bash scripts/usb-sync/test-kidvid-usb-sync.sh`.
