@@ -86,7 +86,7 @@ def tool(env, name, candidates):
 
 
 IDEVICE_ID = lambda: tool("KIDVID_IDEVICE_ID", "idevice_id", ["/opt/homebrew/bin/idevice_id", "/usr/local/bin/idevice_id"])
-DEVICECTL = lambda: tool("KIDVID_DEVICECTL", "devicectl", [])
+DEVICECTL = lambda: tool("KIDVID_DEVICECTL", "devicectl", ["/usr/bin/devicectl"])
 STAGE = lambda: os.environ.get("KIDVID_STAGE_SCRIPT") or os.path.join(REPO, "scripts", "stage-480.sh")
 
 
@@ -364,9 +364,32 @@ def launch_app(udid, bundle, timeout):
 
 # ---------------------------------------------------------------- per-device
 
+def manual_push_running(label):
+    """True if scripts/push-library-to-ios.sh holds its per-phone lock."""
+    status_dir = os.environ.get("KIDVID_IOS_SYNC_STATUS_DIR") or "/tmp/kidvid-ios-sync"
+    lock = os.path.join(status_dir, "%s.lock" % label)
+    try:
+        with open(lock) as f:
+            pid = int(f.read().strip() or "0")
+    except (OSError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
 def handle(cfg, dev, dst, dry, t):
     """Returns new status string."""
     label, udid = dev["label"], dev["udid"]
+    if manual_push_running(label):
+        log("%s (%s): manual push-library-to-ios.sh is running; will retry later" % (label, udid))
+        return "busy"
     bundle = cfg.get("bundle_id", "com.kidvid.ios")
     ctimeout = int(cfg.get("command_timeout_sec", 120))
     tag = "%s (%s)" % (label, udid)
@@ -418,10 +441,11 @@ def handle(cfg, dev, dst, dry, t):
         log("%s: list %s missing" % (tag, list_path))
         return "failed"
     names = read_list(list_path)
+    fp = sha_file(list_path) + ":" + library_fingerprint(names)
     if not names:
         log("%s: list %s empty; nothing to sync" % (tag, list_path))
+        dst["fingerprint"] = fp
         return "ok"
-    fp = sha_file(list_path) + ":" + library_fingerprint(names)
     dst["fingerprint_now"] = fp
 
     try:
@@ -453,8 +477,15 @@ def handle(cfg, dev, dst, dry, t):
         except CmdError as e:
             log("%s: copy failed%s: %s %s" % (tag, " (locked)" if e.locked else "", e, e.output[-300:].strip()))
             return "locked" if e.locked else "failed"
-        after = device_videos(udid, bundle, ctimeout)
-        still = [n for n in staged_missing if n not in after or after.get(n)]
+        # devicectl can return before copied files settle; poll like
+        # push-library-to-ios.sh does, up to settle_timeout_sec.
+        settle_deadline = time.time() + int(cfg.get("settle_timeout_sec", 600))
+        while True:
+            after = device_videos(udid, bundle, ctimeout)
+            still = [n for n in staged_missing if n not in after or after.get(n)]
+            if not still or time.time() >= settle_deadline:
+                break
+            time.sleep(int(cfg.get("settle_poll_sec", 15)))
         not_staged = [n for n in missing if n not in staged]
         if still or not_staged:
             log("%s: sync incomplete; still missing %d (not staged %d)" % (tag, len(still), len(not_staged)))
@@ -483,6 +514,10 @@ def should_act(prev, attached_before, t, cfg, fp_now=None):
     if status == "locked":
         if t >= prev.get("last_attempt", 0) + int(cfg.get("locked_retry_sec", 60)):
             return True, "retry after locked"
+        return False, ""
+    if status == "busy":
+        if t >= prev.get("last_attempt", 0) + int(cfg.get("locked_retry_sec", 60)):
+            return True, "retry after manual push"
         return False, ""
     if status in ("failed", "partial", "running"):
         if t >= prev.get("last_attempt", 0) + int(cfg.get("failed_retry_sec", 900)):
@@ -558,7 +593,9 @@ def one_pass(dry=False):
                 prev["status"] = "dry-run"
             else:
                 prev["status"] = status
-            prev["last_attempt"] = t
+            # Retry windows count from when the attempt finished, so a long
+            # staging/copy run still waits the full retry delay.
+            prev["last_attempt"] = now() if not os.environ.get("KIDVID_USB_NOW") else t
             prev.pop("fingerprint_now", None)
             log("%s (%s): result %s" % (dev["label"], dev["udid"], status))
         # Dry-run saves only the attach/detach + ignored-device bookkeeping so

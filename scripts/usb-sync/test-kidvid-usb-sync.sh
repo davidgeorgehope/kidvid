@@ -209,6 +209,38 @@ usb "$SILVER"
 run --once >/dev/null
 check "installed app -> no install call" bash -c "! grep -q 'install app' '$FAKE_CALLS'"
 
+# 12b. empty list stores its fingerprint (no repeated checks while plugged)
+usb
+run --once >/dev/null
+: > "$T/repo/lists/silver.txt"
+usb "$SILVER"
+run --once >/dev/null
+check "empty list -> ok" test "$(state_status $SILVER)" = ok
+n=$(calls_for $SILVER)
+run --once >/dev/null; run --once >/dev/null
+check "empty list while plugged -> no repeated device checks" test "$(calls_for $SILVER)" = "$n"
+printf 'A.mp4\nB.mp4\nC.mp4\nD.mp4\n' > "$T/repo/lists/silver.txt"
+run --once >/dev/null
+check "list refilled while plugged -> noticed and synced" test "$(calls_for $SILVER)" -gt "$n"
+
+# 12c. manual push-library-to-ios.sh lock is respected
+usb
+run --once >/dev/null
+mkdir -p "$T/manual"; export KIDVID_IOS_SYNC_STATUS_DIR="$T/manual"
+sleep 60 & sleeper=$!
+echo $sleeper > "$T/manual/silver.lock"
+usb "$SILVER"
+: > "$FAKE_CALLS"
+run --once >/dev/null
+check "manual push running -> busy" test "$(state_status $SILVER)" = busy
+check "manual push running -> phone not touched" test ! -s "$FAKE_CALLS"
+kill $sleeper; wait $sleeper 2>/dev/null
+rm -f "$T/manual/silver.lock"
+unset KIDVID_IOS_SYNC_STATUS_DIR
+
+# 12d. devicectl resolves without Xcode on PATH
+check "devicectl lookup includes /usr/bin/devicectl" grep -q '"/usr/bin/devicectl"' "$SCRIPT"
+
 # 13. plist
 if command -v plutil >/dev/null 2>&1; then
   check "plutil -lint plist" plutil -lint "$PLIST"
